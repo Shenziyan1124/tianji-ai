@@ -46,3 +46,7 @@ tj:
         - /users/ids
   jdbc:
     database: tj_message
+  sms:
+    ali:
+      accessId: YOUR_ALIYUN_ACCESS_ID
+      accessSecret: YOUR_ALIYUN_ACCESS_SECRET
