@@ -14,6 +14,8 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
+import java.util.List;
+
 
 @Slf4j
 @Service
@@ -47,5 +49,16 @@ public class ChatSessionServiceImpl extends ServiceImpl<ChatSessionMapper, ChatS
         save(session);
 
         return sessionVO;
+    }
+
+    /**
+     * 热门会话
+     *
+     * @param num 热门会话的数量
+     * @return 热门会话列表
+     */
+    @Override
+    public List<SessionVO.Example> hotExamples(Integer num) {
+        return RandomUtil.randomEleList(sessionProperties.getExamples(), num);
     }
 }
