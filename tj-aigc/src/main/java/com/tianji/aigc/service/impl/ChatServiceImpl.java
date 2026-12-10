@@ -49,8 +49,7 @@ public class ChatServiceImpl implements ChatService {
                         .stream() // 流式生成
                         .chatResponse() // 大模型生成的响应
                         .doFirst(() -> GENERATE_STATUS.put(sessionId, true)) // 第一次生成的时候设置生成标识
-                        .doOnError(e -> GENERATE_STATUS.remove(sessionId)) // 异常结束 -> 移除生成标识
-                        .doOnComplete(() -> GENERATE_STATUS.remove(sessionId)) // 正常结束 -> 移除生成标识
+                        .doFinally(signal -> GENERATE_STATUS.remove(sessionId)) // 正常结束/异常/取消 -> 移除生成标识
                         .takeWhile(
                                 // 看GENERATE_STATUS中是否有 sessionId 的记录, 如果没有则返回 false, 表示停止生成
                                 response -> GENERATE_STATUS.getOrDefault(sessionId, false)
