@@ -8,12 +8,17 @@ import com.tianji.aigc.vo.ChatEventVO;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
+import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
+import reactor.core.scheduler.Schedulers;
 
-import java.util.HashMap;
+import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 @Slf4j
 @Service
@@ -26,7 +31,19 @@ public class ChatServiceImpl implements ChatService {
     // 通过一个容器,保存当前会话的id 以及是否生成的标识, 用于后续停止会话
     // 为什么不用一个变量, 得考虑到多并发的情况, 多并发就不能用一个变量
     // 容器实现 1.map 2.后续考虑到分布式情况, 可以考虑redis
-    private static final Map<String, Boolean> GENERATE_STATUS = new ConcurrentHashMap<>();
+    // 一 map版本
+    // private static final Map<String, Boolean> GENERATE_STATUS = new ConcurrentHashMap<>();
+
+    // 二 redis版本
+    private final StringRedisTemplate redisTemplate;
+    private static final String GEN_KEY = "chat:gen:";
+    // TTL 只是兜底，防止实例崩溃后标记永久残留；要大于一次回答的最长耗时
+    private static final Duration GEN_TTL = Duration.ofMinutes(10);
+
+    // 三 本地缓存版：token 热路径只读本地开关，每 500ms 从 Redis 同步一次
+    // key: sessionId, value: 这条流自己的开关（每个请求独一份，方便区分新旧请求）
+    private final Map<String, AtomicBoolean> localFlags = new ConcurrentHashMap<>();
+    private static final Duration SYNC_INTERVAL = Duration.ofMillis(500);
 
     /**
      * 聊天
@@ -37,36 +54,69 @@ public class ChatServiceImpl implements ChatService {
      */
     @Override
     public Flux<ChatEventVO> chat(String question, String sessionId) {
+        // 一 map版本
         // 设置生成标识, 表示正在生成中,在停止会话的时候需要用到
         // GENERATE_STATUS.put(sessionId, true);
 
-        return Flux.defer(() -> chatClient.prompt()
-                        .system(promptSystemSpec -> promptSystemSpec
-                                .text(systemPromptConfig.getChatSystemMessage().get()) // 系统提示词
-                                .param("now", DateUtil.now()) // 提示词中的变量 now
-                        )
-                        .user(question) // 用户问题
-                        .stream() // 流式生成
-                        .chatResponse() // 大模型生成的响应
-                        .doFirst(() -> GENERATE_STATUS.put(sessionId, true)) // 第一次生成的时候设置生成标识
-                        .doFinally(signal -> GENERATE_STATUS.remove(sessionId)) // 正常结束/异常/取消 -> 移除生成标识
-                        .takeWhile(
-                                // 看GENERATE_STATUS中是否有 sessionId 的记录, 如果没有则返回 false, 表示停止生成
-                                response -> GENERATE_STATUS.getOrDefault(sessionId, false)
-                        ) // 后续生成内容的条件, true -> 继续生成, false停止生成
+        // 二 redis版本
+        redisTemplate.opsForValue().set(GEN_KEY + sessionId, "1", GEN_TTL);
 
-                        .map(chatResponse -> {
-                            // 大模型生成的内容
-                            String text = chatResponse.getResult().getOutput().getText();
-                            return ChatEventVO.builder()
-                                    .eventData(text)
-                                    .eventType(ChatEventTypeEnum.DATA.getValue())
-                                    .build();
-                        })
-                        .concatWith(Flux.just(ChatEventVO.builder()
-                                .eventType(ChatEventTypeEnum.STOP.getValue())
-                                .build())) // 添加结束标记
-                )
+        // 本地开关：token 热路径只读它，不产生网络调用
+        AtomicBoolean generating = new AtomicBoolean(true);
+        // 从 Redis 同步状态的定时任务，流结束时释放
+        AtomicReference<Disposable> poller = new AtomicReference<>();
+
+        return Flux.defer(() -> {
+                    // 订阅时向 Redis 确认一次：停止请求可能比订阅先到
+                    if (!isGeneratingInRedis(sessionId)) {
+                        return Flux.empty();
+                    }
+                    generating.set(true);
+                    // 登记本地开关，并启动每 500ms 一次的同步
+                    localFlags.put(sessionId, generating);
+                    poller.set(Flux.interval(SYNC_INTERVAL)
+                            // Redis 是阻塞调用，放到弹性线程池，别占用 parallel 调度线程
+                            .publishOn(Schedulers.boundedElastic())
+                            .subscribe(tick -> {
+                                try {
+                                    generating.set(isGeneratingInRedis(sessionId));
+                                } catch (Exception e) {
+                                    log.warn("同步生成状态失败, sessionId={}", sessionId, e);
+                                }
+                            }));
+
+                    return chatClient.prompt()
+                            .system(promptSystemSpec -> promptSystemSpec
+                                    .text(systemPromptConfig.getChatSystemMessage().get()) // 系统提示词
+                                    .param("now", DateUtil.now()) // 提示词中的变量 now
+                            )
+                            .user(question) // 用户问题
+                            .stream() // 流式生成
+                            .chatResponse() // 大模型生成的响应
+                            // 只读本地开关（纳秒级），停止延迟最多一个同步周期（500ms）
+                            .takeWhile(response -> generating.get())
+                            .map(chatResponse -> {
+                                // 大模型生成的内容
+                                String text = chatResponse.getResult().getOutput().getText();
+                                return ChatEventVO.builder()
+                                        .eventData(text)
+                                        .eventType(ChatEventTypeEnum.DATA.getValue())
+                                        .build();
+                            });
+                })
+                // 正常结束 / 被停止 / 异常，都补一个 STOP 事件
+                .concatWith(Flux.just(ChatEventVO.builder()
+                        .eventType(ChatEventTypeEnum.STOP.getValue())
+                        .build()))
+                .doFinally(signal -> {
+                    // 释放轮询任务，避免线程/任务泄漏
+                    Disposable disposable = poller.getAndSet(null);
+                    if (disposable != null) {
+                        disposable.dispose();
+                    }
+                    // 只移除自己的开关，避免误删同一会话的新请求
+                    localFlags.remove(sessionId, generating);
+                })
                 .onErrorResume(e -> {
                     log.error("聊天失败", e);
                     return Flux.just(
@@ -83,12 +133,24 @@ public class ChatServiceImpl implements ChatService {
     }
 
     /**
+     * 是否还在生成中：Redis 中存在标记表示继续生成，被删除表示停止
+     */
+    private boolean isGeneratingInRedis(String sessionId) {
+        return Boolean.TRUE.equals(redisTemplate.hasKey(GEN_KEY + sessionId));
+    }
+
+    /**
      * 停止聊天
      * @param sessionId
      */
     @Override
     public void stop(String sessionId) {
-        // 移除生成标识, 表示生成结束
-        GENERATE_STATUS.remove(sessionId);
+        // 1. 删除 Redis 标记：其他实例最多 500ms 后同步到本地开关
+        redisTemplate.delete(GEN_KEY + sessionId);
+        // 2. 本实例有这条流的话，立即关掉本地开关，不用等下一次同步
+        AtomicBoolean flag = localFlags.get(sessionId);
+        if (flag != null) {
+            flag.set(false);
+        }
     }
 }
