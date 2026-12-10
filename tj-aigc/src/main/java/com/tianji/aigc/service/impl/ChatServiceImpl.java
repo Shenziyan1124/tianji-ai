@@ -1,5 +1,7 @@
 package com.tianji.aigc.service.impl;
 
+import cn.hutool.core.date.DateUtil;
+import com.tianji.aigc.config.SystemPromptConfig;
 import com.tianji.aigc.enums.ChatEventTypeEnum;
 import com.tianji.aigc.service.ChatService;
 import com.tianji.aigc.vo.ChatEventVO;
@@ -15,6 +17,7 @@ import reactor.core.publisher.Flux;
 public class ChatServiceImpl implements ChatService {
 
     private final ChatClient chatClient;
+    private final SystemPromptConfig systemPromptConfig;
 
     /**
      * 聊天
@@ -26,6 +29,10 @@ public class ChatServiceImpl implements ChatService {
     @Override
     public Flux<ChatEventVO> chat(String question, String sessionId) {
         return Flux.defer(() -> chatClient.prompt()
+                        .system(promptSystemSpec -> promptSystemSpec
+                                .text(systemPromptConfig.getChatSystemMessage().get()) // 系统提示词
+                                .param("now", DateUtil.now()) // 提示词中的变量 now
+                        )
                         .user(question) // 用户问题
                         .stream()
                         .chatResponse()
