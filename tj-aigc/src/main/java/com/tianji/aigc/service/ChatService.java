@@ -12,4 +12,10 @@ public interface ChatService {
      * @return
      */
     Flux<ChatEventVO> chat(String question, String sessionId);
+
+    /**
+     * 停止聊天
+     * @param sessionId
+     */
+    void stop(String sessionId);
 }
