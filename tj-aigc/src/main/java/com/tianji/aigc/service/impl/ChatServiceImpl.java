@@ -8,6 +8,7 @@ import com.tianji.aigc.vo.ChatEventVO;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.memory.ChatMemory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import reactor.core.Disposable;
@@ -54,6 +55,9 @@ public class ChatServiceImpl implements ChatService {
      */
     @Override
     public Flux<ChatEventVO> chat(String question, String sessionId) {
+        // 将对话id转换为会话id
+        String conversationId = ChatService.getConversationId(sessionId);
+
         // 一 map版本
         // 设置生成标识, 表示正在生成中,在停止会话的时候需要用到
         // GENERATE_STATUS.put(sessionId, true);
@@ -90,6 +94,7 @@ public class ChatServiceImpl implements ChatService {
                                     .text(systemPromptConfig.getChatSystemMessage().get()) // 系统提示词
                                     .param("now", DateUtil.now()) // 提示词中的变量 now
                             )
+                            .advisors(advisor -> advisor.param(ChatMemory.CONVERSATION_ID,conversationId)) // 设置对话记忆中的对话id
                             .user(question) // 用户问题
                             .stream() // 流式生成
                             .chatResponse() // 大模型生成的响应
