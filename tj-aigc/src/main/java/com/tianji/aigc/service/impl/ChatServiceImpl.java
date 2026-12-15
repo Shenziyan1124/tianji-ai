@@ -1,6 +1,7 @@
 package com.tianji.aigc.service.impl;
 
 import cn.hutool.core.date.DateUtil;
+import cn.hutool.core.util.StrUtil;
 import com.tianji.aigc.config.SystemPromptConfig;
 import com.tianji.aigc.enums.ChatEventTypeEnum;
 import com.tianji.aigc.service.ChatService;
@@ -9,10 +10,12 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.memory.ChatMemory;
+import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import reactor.core.Disposable;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.SignalType;
 import reactor.core.scheduler.Schedulers;
 
 import java.time.Duration;
@@ -46,6 +49,9 @@ public class ChatServiceImpl implements ChatService {
     private final Map<String, AtomicBoolean> localFlags = new ConcurrentHashMap<>();
     private static final Duration SYNC_INTERVAL = Duration.ofMillis(500);
 
+
+    private final ChatMemory chatMemory;
+
     /**
      * 聊天
      *
@@ -69,6 +75,10 @@ public class ChatServiceImpl implements ChatService {
         AtomicBoolean generating = new AtomicBoolean(true);
         // 从 Redis 同步状态的定时任务，流结束时释放
         AtomicReference<Disposable> poller = new AtomicReference<>();
+
+
+        // 大模型输出内容的缓存器，用于在输出中断后的数据存储
+        StringBuilder outputBuilder = new StringBuilder();
 
         return Flux.defer(() -> {
                     // 订阅时向 Redis 确认一次：停止请求可能比订阅先到
@@ -94,7 +104,7 @@ public class ChatServiceImpl implements ChatService {
                                     .text(systemPromptConfig.getChatSystemMessage().get()) // 系统提示词
                                     .param("now", DateUtil.now()) // 提示词中的变量 now
                             )
-                            .advisors(advisor -> advisor.param(ChatMemory.CONVERSATION_ID,conversationId)) // 设置对话记忆中的对话id
+                            .advisors(advisor -> advisor.param(ChatMemory.CONVERSATION_ID, conversationId)) // 设置对话记忆中的对话id
                             .user(question) // 用户问题
                             .stream() // 流式生成
                             .chatResponse() // 大模型生成的响应
@@ -103,6 +113,10 @@ public class ChatServiceImpl implements ChatService {
                             .map(chatResponse -> {
                                 // 大模型生成的内容
                                 String text = chatResponse.getResult().getOutput().getText();
+
+                                // 追加到输出内容中
+                                outputBuilder.append(text);
+
                                 return ChatEventVO.builder()
                                         .eventData(text)
                                         .eventType(ChatEventTypeEnum.DATA.getValue())
@@ -121,6 +135,14 @@ public class ChatServiceImpl implements ChatService {
                     }
                     // 只移除自己的开关，避免误删同一会话的新请求
                     localFlags.remove(sessionId, generating);
+
+
+                    // 2. 只有"被中断"才补写半截回答
+                    //    正常完成时，MessageChatMemoryAdvisor 已经写过完整回答了，别重复
+                    boolean interrupted = signal == SignalType.CANCEL || !generating.get();
+                    if (interrupted) {
+                        saveStopHistoryRecord(conversationId, outputBuilder.toString());
+                    }
                 })
                 .onErrorResume(e -> {
                     log.error("聊天失败", e);
@@ -146,6 +168,7 @@ public class ChatServiceImpl implements ChatService {
 
     /**
      * 停止聊天
+     *
      * @param sessionId
      */
     @Override
@@ -156,6 +179,25 @@ public class ChatServiceImpl implements ChatService {
         AtomicBoolean flag = localFlags.get(sessionId);
         if (flag != null) {
             flag.set(false);
+        }
+    }
+
+    /**
+     * 保存停止输出的记录
+     *
+     * @param conversationId 会话id
+     * @param content        大模型输出的内容
+     */
+    private void saveStopHistoryRecord(String conversationId, String content) {
+        if (StrUtil.isBlank(content)) {
+            return;   // 还没吐第一个字就点了停止，没必要存一条空回答
+        }
+
+        try {
+            chatMemory.add(conversationId, new AssistantMessage(content));
+        } catch (Exception e) {
+            // 必须自己 catch：Reactor 回调里抛出的异常会被丢弃，只会打一行 onErrorDropped
+            log.error("保存中断回答失败,conversationId={}", conversationId, e);
         }
     }
 }
