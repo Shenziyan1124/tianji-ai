@@ -11,6 +11,7 @@ import org.springframework.ai.chat.memory.MessageWindowChatMemory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.data.redis.core.StringRedisTemplate;
 
 @Configuration // 配置类
 public class SpringAIConfig {
@@ -42,10 +43,12 @@ public class SpringAIConfig {
 
     /**
      * 基于Redis的会话历史
+     * 【修复3】改成构造器传参：StringRedisTemplate 由 Spring 注入后手动 new 给 Repository，
+     * 因为 Repository 不是 @Component，类里的 @Resource 字段注入不会生效。
      */
     @Bean
-    public ChatMemoryRepository redisChatMemoryRepository() {
-        return new RedisChatMemoryRepository();
+    public ChatMemoryRepository redisChatMemoryRepository(StringRedisTemplate stringRedisTemplate) {
+        return new RedisChatMemoryRepository(stringRedisTemplate);
     }
 
     /**
