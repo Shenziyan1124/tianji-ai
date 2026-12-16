@@ -62,4 +62,41 @@ public class MessageUtil {
         throw new RuntimeException("Message data conversion failed.");
     }
 
+
+    /**
+     * Message → 可持久化的对象
+     */
+    public static MyMessage toStored(Message message) {
+        MyMessage my = BeanUtil.toBean(message, MyMessage.class);
+        my.setTextContent(message.getText());
+        if (message instanceof AssistantMessage assistant) {
+            my.setToolCalls(assistant.getToolCalls());
+        }
+        if (message instanceof ToolResponseMessage tool) {
+            my.setToolResponses(tool.getResponses());
+        }
+        return my;
+    }
+
+
+    /**
+     * 持久化对象 → Message
+     */
+    public static Message toMessage(MyMessage my) {
+        MessageType type = MessageType.valueOf(my.getMessageType());
+        return switch (type) {
+            case SYSTEM -> new SystemMessage(my.getTextContent());
+            case USER -> UserMessage.builder()
+                    .text(my.getTextContent())
+                    .metadata(my.getMetadata())
+                    .media(my.getMedia())
+                    .build();
+            case ASSISTANT -> new AssistantMessage(
+                    my.getTextContent(), my.getMetadata(), my.
+                    getToolCalls());
+            case TOOL -> new ToolResponseMessage(
+                    my.getToolResponses(), my.getMetadata());
+        };
+    }
+
 }
