@@ -3,6 +3,7 @@ package com.tianji.aigc.config;
 import com.tianji.aigc.memory.MongoChatMemoryRepository;
 import com.tianji.aigc.memory.MysqlChatMemoryRepository;
 import com.tianji.aigc.memory.RedisChatMemoryRepository;
+import com.tianji.aigc.tools.CourseTools;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
@@ -28,10 +29,12 @@ public class SpringAIConfig {
     @Bean // 创建 ChatClient Bean
     public ChatClient chatClient(ChatClient.Builder chatClientBuilder,
                                  Advisor loggerAdvisor, // 日志记录器
-                                 Advisor messageChatMemoryAdvisor // 聊天记忆
+                                 Advisor messageChatMemoryAdvisor, // 聊天记忆
+                                 CourseTools courseTools
     ) {
         return chatClientBuilder
                 .defaultAdvisors(loggerAdvisor,messageChatMemoryAdvisor) //添加 Advisor 功能增强
+                .defaultTools(courseTools)
                 .build();
     }
 
