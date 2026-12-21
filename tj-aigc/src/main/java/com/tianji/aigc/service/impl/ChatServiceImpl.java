@@ -1,8 +1,12 @@
 package com.tianji.aigc.service.impl;
 
 import cn.hutool.core.date.DateUtil;
+import cn.hutool.core.util.IdUtil;
+import cn.hutool.core.util.ObjectUtil;
 import cn.hutool.core.util.StrUtil;
 import com.tianji.aigc.config.SystemPromptConfig;
+import com.tianji.aigc.config.ToolResultHolder;
+import com.tianji.aigc.constants.Constant;
 import com.tianji.aigc.enums.ChatEventTypeEnum;
 import com.tianji.aigc.service.ChatService;
 import com.tianji.aigc.vo.ChatEventVO;
@@ -29,6 +33,9 @@ import java.util.concurrent.atomic.AtomicReference;
 @RequiredArgsConstructor
 public class ChatServiceImpl implements ChatService {
 
+    public static final ChatEventVO STOP_EVENT = ChatEventVO.builder()
+            .eventType(ChatEventTypeEnum.STOP.getValue())
+            .build();
     private final ChatClient chatClient;
     private final SystemPromptConfig systemPromptConfig;
 
@@ -63,6 +70,11 @@ public class ChatServiceImpl implements ChatService {
     public Flux<ChatEventVO> chat(String question, String sessionId) {
         // 将对话id转换为会话id
         String conversationId = ChatService.getConversationId(sessionId);
+
+        // 【修复1】requestId 必须每次请求生成一个，不能写成类的成员变量：
+        // ChatServiceImpl 是单例 Bean，成员变量只在启动时初始化一次，
+        // 所有请求共用同一个 requestId，并发时会互相覆盖工具结果。
+        String requestId = IdUtil.simpleUUID();
 
         // 一 map版本
         // 设置生成标识, 表示正在生成中,在停止会话的时候需要用到
@@ -105,6 +117,7 @@ public class ChatServiceImpl implements ChatService {
                                     .param("now", DateUtil.now()) // 提示词中的变量 now
                             )
                             .advisors(advisor -> advisor.param(ChatMemory.CONVERSATION_ID, conversationId)) // 设置对话记忆中的对话id
+                            .toolContext(Map.of(Constant.REQUEST_ID, requestId))  // 向工具中添加请求id
                             .user(question) // 用户问题
                             .stream() // 流式生成
                             .chatResponse() // 大模型生成的响应
@@ -123,10 +136,25 @@ public class ChatServiceImpl implements ChatService {
                                         .build();
                             });
                 })
-                // 正常结束 / 被停止 / 异常，都补一个 STOP 事件
-                .concatWith(Flux.just(ChatEventVO.builder()
-                        .eventType(ChatEventTypeEnum.STOP.getValue())
-                        .build()))
+                // 工具查到的课程结果通过 PARAM 事件带给前端，前端据此渲染课程卡片。
+                // 这里必须用 defer 延迟执行：等到订阅这段流时，模型文本流已经结束，
+                // 工具也早已执行完并把结果写进了 ToolResultHolder，此时才能取到数据。
+                .concatWith(Flux.defer(() -> {
+                    Map<String, Object> stringObjectMap = ToolResultHolder.get(requestId);
+                    if (ObjectUtil.isNotEmpty(stringObjectMap)) {
+                        return Flux.just(ChatEventVO.builder()
+                                        .eventType(ChatEventTypeEnum.PARAM.getValue())
+                                        .eventData(stringObjectMap)
+                                        .build(),
+                                STOP_EVENT
+                        );
+                    }
+
+                    // 正常结束 / 被停止 / 异常，都补一个 STOP 事件
+                    return Flux.just(STOP_EVENT);
+                }))
+
+
                 .doFinally(signal -> {
                     // 释放轮询任务，避免线程/任务泄漏
                     Disposable disposable = poller.getAndSet(null);
@@ -136,6 +164,10 @@ public class ChatServiceImpl implements ChatService {
                     // 只移除自己的开关，避免误删同一会话的新请求
                     localFlags.remove(sessionId, generating);
 
+                    // 【修复2】无论正常完成、被停止还是异常，都要清掉本次请求暂存的工具结果。
+                    // 如果只在 concatWith 里清理，用户点停止或流报错时不会走到那里，
+                    // 静态 Map 里的数据就会一直留着，长期运行会内存泄漏。
+                    ToolResultHolder.remove(requestId);
 
                     // 2. 只有"被中断"才补写半截回答
                     //    正常完成时，MessageChatMemoryAdvisor 已经写过完整回答了，别重复
