@@ -10,6 +10,7 @@ import com.tianji.aigc.constants.Constant;
 import com.tianji.aigc.enums.ChatEventTypeEnum;
 import com.tianji.aigc.service.ChatService;
 import com.tianji.aigc.vo.ChatEventVO;
+import com.tianji.common.utils.UserContext;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
@@ -71,6 +72,9 @@ public class ChatServiceImpl implements ChatService {
         // 将对话id转换为会话id
         String conversationId = ChatService.getConversationId(sessionId);
 
+        // 获取用户id
+        Long userId = UserContext.getUser();
+
         // 【修复1】requestId 必须每次请求生成一个，不能写成类的成员变量：
         // ChatServiceImpl 是单例 Bean，成员变量只在启动时初始化一次，
         // 所有请求共用同一个 requestId，并发时会互相覆盖工具结果。
@@ -117,7 +121,7 @@ public class ChatServiceImpl implements ChatService {
                                     .param("now", DateUtil.now()) // 提示词中的变量 now
                             )
                             .advisors(advisor -> advisor.param(ChatMemory.CONVERSATION_ID, conversationId)) // 设置对话记忆中的对话id
-                            .toolContext(Map.of(Constant.REQUEST_ID, requestId))  // 向工具中添加请求id
+                            .toolContext(Map.of(Constant.REQUEST_ID, requestId,Constant.USER_ID, userId))  // 向工具中添加请求id
                             .user(question) // 用户问题
                             .stream() // 流式生成
                             .chatResponse() // 大模型生成的响应
