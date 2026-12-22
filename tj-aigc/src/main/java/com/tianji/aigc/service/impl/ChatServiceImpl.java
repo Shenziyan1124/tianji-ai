@@ -15,7 +15,9 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.memory.ChatMemory;
+import org.springframework.ai.chat.memory.ChatMemoryRepository;
 import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.messages.Message;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import reactor.core.Disposable;
@@ -24,6 +26,9 @@ import reactor.core.publisher.SignalType;
 import reactor.core.scheduler.Schedulers;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -59,6 +64,9 @@ public class ChatServiceImpl implements ChatService {
 
 
     private final ChatMemory chatMemory;
+    // 会话记忆的底层存储（Redis/MySQL/Mongo 由 SpringAIConfig 按配置选择），
+    // 这里用来把工具查到的卡片参数补写到最后一条 assistant 消息上
+    private final ChatMemoryRepository chatMemoryRepository;
 
     /**
      * 聊天
@@ -146,6 +154,13 @@ public class ChatServiceImpl implements ChatService {
                 .concatWith(Flux.defer(() -> {
                     Map<String, Object> stringObjectMap = ToolResultHolder.get(requestId);
                     if (ObjectUtil.isNotEmpty(stringObjectMap)) {
+                        // 【修复5】正常生成完成时，把本次工具结果补进最后一条 assistant 消息的 metadata，
+                        // 这样 MessageUtil.toJson 才能把 params 存进 MySQL/Redis/Mongo 的消息 JSON，
+                        // 历史会话查询时前端才能继续渲染卡片。
+                        // 加 generating 判断是为了避免用户点“停止”时把本次卡片错误地挂到上一条回答上。
+                        if (generating.get()) {
+                            attachParamsToLastAssistant(conversationId, stringObjectMap);
+                        }
                         return Flux.just(ChatEventVO.builder()
                                         .eventType(ChatEventTypeEnum.PARAM.getValue())
                                         .eventData(stringObjectMap)
@@ -215,6 +230,45 @@ public class ChatServiceImpl implements ChatService {
         AtomicBoolean flag = localFlags.get(sessionId);
         if (flag != null) {
             flag.set(false);
+        }
+    }
+
+    /**
+     * 把工具结果（卡片数据）补写到本次回答对应的 assistant 消息 metadata 中。
+     * <p>
+     * 为什么需要这一步：MessageChatMemoryAdvisor 保存 assistant 消息时只拿模型返回的文本，
+     * 它不知道 ToolResultHolder 里的卡片数据；而 MessageUtil.toJson 又只从 metadata 里取 params。
+     * 所以这里在模型流结束后，找到最后一条 assistant 消息，把 params 写进它的 metadata 再保存回去。
+     *
+     * @param conversationId 对话id
+     * @param params         本次请求工具产生的参数（课程卡片等）
+     */
+    private void attachParamsToLastAssistant(String conversationId, Map<String, Object> params) {
+        try {
+            // chatMemory.get 返回的 List 可能不可变，先复制一份再修改
+            List<Message> messages = new ArrayList<>(chatMemory.get(conversationId));
+
+            // 从后往前找最后一条 assistant 消息
+            for (int i = messages.size() - 1; i >= 0; i--) {
+                if (messages.get(i) instanceof AssistantMessage assistant) {
+                    // AssistantMessage 不可变，复制 metadata 后重新构造一条
+                    Map<String, Object> metadata = new HashMap<>(assistant.getMetadata());
+                    metadata.put("params", params);
+
+                    messages.set(i, new AssistantMessage(
+                            assistant.getText(),
+                            metadata,
+                            assistant.getToolCalls(),
+                            assistant.getMedia()));
+
+                    // 全量覆盖保存，下次 chatMemory.get 就能读到带 params 的消息
+                    chatMemoryRepository.saveAll(conversationId, messages);
+                    return;
+                }
+            }
+        } catch (Exception e) {
+            // 历史记录补写失败不能影响本次实时回答和卡片推送，只记录日志
+            log.error("保存卡片参数到对话记忆失败, conversationId={}", conversationId, e);
         }
     }
 

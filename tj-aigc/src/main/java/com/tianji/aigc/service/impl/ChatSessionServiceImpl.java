@@ -22,6 +22,7 @@ import org.springframework.ai.chat.messages.MessageType;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
+import java.util.Map;
 
 
 @Slf4j
@@ -89,10 +90,17 @@ public class ChatSessionServiceImpl extends ServiceImpl<ChatSessionMapper, ChatS
                 .filter(message ->
                         message.getMessageType() == MessageType.ASSISTANT ||
                                 message.getMessageType() == MessageType.USER)
-                .map(message -> MessageVO.builder()
-                        .type(MessageTypeEnum.valueOf(message.getMessageType().name()))
-                        .content(message.getText())
-                        .build())
+                .map(message -> {
+                    Object params = message.getMetadata().get("params");
+
+                    return MessageVO.builder()
+                            .type(MessageTypeEnum.valueOf(message.getMessageType().name()))
+                            .content(message.getText())
+                            .params(params instanceof Map<?, ?> map
+                                    ? (Map<String, Object>) map
+                                    : null)
+                            .build();
+                })
                 .toList();
 
     }

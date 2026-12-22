@@ -4,6 +4,9 @@ import cn.hutool.core.bean.BeanUtil;
 import cn.hutool.json.JSONUtil;
 import org.springframework.ai.chat.messages.*;
 
+import java.util.HashMap;
+import java.util.Map;
+
 /**
  * 消息转换工具类，提供消息对象与JSON字符串之间的转换功能，主要用于Redis存储格式转换
  */
@@ -21,6 +24,12 @@ public class MessageUtil {
         myMessage.setTextContent(message.getText());
         if (message instanceof AssistantMessage assistantMessage) {
             myMessage.setToolCalls(assistantMessage.getToolCalls());
+
+            // 获取工具调用的结果,存储到params中
+            Object params = message.getMetadata().get("params");
+            if (params instanceof Map<?, ?> map) {
+                myMessage.setParams((Map<String, Object>) map);
+            }
         }
 
         if (message instanceof ToolResponseMessage toolResponseMessage) {
@@ -52,7 +61,15 @@ public class MessageUtil {
                         .build();
             }
             case ASSISTANT -> {
-                return new AssistantMessage(myMessage.getTextContent(), myMessage.getMetadata(), myMessage.getToolCalls());
+                HashMap<String, Object> metadata = new HashMap<>(myMessage.getMetadata());
+                // 老数据里可能没有 params 字段，先判空避免 NPE
+                if (myMessage.getParams() != null && !myMessage.getParams().isEmpty()) {
+                    metadata.put("params", myMessage.getParams());
+                }
+                return new AssistantMessage(
+                        myMessage.getTextContent(),
+                        metadata,
+                        myMessage.getToolCalls());
             }
             case TOOL -> {
                 return new ToolResponseMessage(myMessage.getToolResponses(), myMessage.getMetadata());
@@ -91,9 +108,16 @@ public class MessageUtil {
                     .metadata(my.getMetadata())
                     .media(my.getMedia())
                     .build();
-            case ASSISTANT -> new AssistantMessage(
-                    my.getTextContent(), my.getMetadata(), my.
-                    getToolCalls());
+            case ASSISTANT -> {
+                Map<String, Object> metadata = new HashMap<>(my.getMetadata());
+                if (my.getParams() != null && !my.getParams().isEmpty()) {
+                    metadata.put("params", my.getParams());
+                }
+                yield new AssistantMessage(
+                        my.getTextContent(),
+                        metadata,
+                        my.getToolCalls());
+            }
             case TOOL -> new ToolResponseMessage(
                     my.getToolResponses(), my.getMetadata());
         };
