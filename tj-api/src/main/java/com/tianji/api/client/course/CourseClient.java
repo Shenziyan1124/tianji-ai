@@ -79,4 +79,13 @@ public interface CourseClient {
     @GetMapping("/courses/baseInfo/{id}")
     CourseBaseInfoDTO baseInfo(@PathVariable("id") Long id,
                                @RequestParam(value = "see", required = false, defaultValue = "1") Boolean see);
+
+    /**
+     * 【修复6】根据课程名称模糊查询课程id列表，供 AI 按关键词搜索课程
+     *
+     * @param name 课程名称关键词，传空字符串时查询全部课程
+     * @return 匹配的课程id列表
+     */
+    @GetMapping("/course/name")
+    List<Long> queryCourseIdByName(@RequestParam("name") String name);
 }
