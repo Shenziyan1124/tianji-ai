@@ -14,10 +14,13 @@ import com.tianji.common.utils.UserContext;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.client.advisor.vectorstore.QuestionAnswerAdvisor;
 import org.springframework.ai.chat.memory.ChatMemory;
 import org.springframework.ai.chat.memory.ChatMemoryRepository;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
+import org.springframework.ai.vectorstore.SearchRequest;
+import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import reactor.core.Disposable;
@@ -38,6 +41,8 @@ import java.util.concurrent.atomic.AtomicReference;
 @Service
 @RequiredArgsConstructor
 public class ChatServiceImpl implements ChatService {
+
+    private final VectorStore vectorStore;
 
     public static final ChatEventVO STOP_EVENT = ChatEventVO.builder()
             .eventType(ChatEventTypeEnum.STOP.getValue())
@@ -104,6 +109,13 @@ public class ChatServiceImpl implements ChatService {
         // 大模型输出内容的缓存器，用于在输出中断后的数据存储
         StringBuilder outputBuilder = new StringBuilder();
 
+        // 创建RAG增强
+        var qaAdvisor = QuestionAnswerAdvisor.builder(this.vectorStore)
+                .searchRequest(
+                        SearchRequest.builder().similarityThreshold(0.6d).topK(6).build()
+                )
+                .build();
+
         return Flux.defer(() -> {
                     // 订阅时向 Redis 确认一次：停止请求可能比订阅先到
                     if (!isGeneratingInRedis(sessionId)) {
@@ -128,7 +140,10 @@ public class ChatServiceImpl implements ChatService {
                                     .text(systemPromptConfig.getChatSystemMessage().get()) // 系统提示词
                                     .param("now", DateUtil.now()) // 提示词中的变量 now
                             )
-                            .advisors(advisor -> advisor.param(ChatMemory.CONVERSATION_ID, conversationId)) // 设置对话记忆中的对话id
+                            .advisors(advisor -> advisor
+                                    // 设置RAG增强
+                                    .advisors(qaAdvisor)
+                                    .param(ChatMemory.CONVERSATION_ID, conversationId)) // 设置对话记忆中的对话id
                             .toolContext(Map.of(Constant.REQUEST_ID, requestId,Constant.USER_ID, userId))  // 向工具中添加请求id
                             .user(question) // 用户问题
                             .stream() // 流式生成
